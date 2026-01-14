@@ -1,42 +1,73 @@
-from fastapi import FastAPI, Depends, Form, Query
-from models.video import VideoCreate, VideoGet
-import  datetime
-from typing import Optional, List
-app = FastAPI()
+from contextlib import asynccontextmanager
+from typing import List
+import asyncio
+
+from fastapi import FastAPI, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import OperationalError
+
+from database import init_db, get_db, engine
+from schemas.video import VideoCreate, VideoRead
+import crud
+
+async def startup_db():
+    max_retries = 10
+    for i in range(max_retries):
+        try:
+            await init_db()
+            print("✅ БД инициализирована")
+            return
+        except OperationalError as e:
+            if i == max_retries - 1:
+                print(f"❌ Не удалось подключиться к БД после {max_retries} попыток: {e}")
+                raise
+            await asyncio.sleep(1)
+            print(f"⏳ Попытка {i+1}{max_retries} подключения к БД...")
 
 
-@app.get("/")
-async def root():
-    return {"message": "Hello World"}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await startup_db()
+    yield
+    await engine.dispose()
+
+app = FastAPI(
+    title="Service to database videos",
+    description="""Сервис является
+простой оберткой над БД PostgreSQL и предоставляет методы для добавления, получения и
+обновления информации о видео.""",
+    lifespan=lifespan
+)
 
 
-@app.get("/hello/{name}")
-async def say_hello(name: str):
-    return {"message": f"Hello {name}"}
-@app.post("/videos")
-async def create_video(params: VideoCreate):
-    return {
-        "video_path": str(params.video_path),
-        "camera_number": params.camera_number,
-        "message": "Video created"
-    }
+@app.post("/videos", response_model=VideoRead, status_code=status.HTTP_201_CREATED)
+async def create_video_endpoint(
+    payload: VideoCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    return await crud.create_video(db, payload)
 
-def get_pagination_video(
-    status: List[str] = Query([]),
-    camera_number: List[int] = Query([]),
-    location: List[str] = Query([]),
-    start_time_from: datetime.datetime = Query(...),
-    start_time_to: datetime.datetime = Query(...)
-) -> VideoGet:
-    return VideoGet(
-        status=status,
-        camera_number=camera_number,
-        location=location,
-        start_time_from=start_time_from,
-        start_time_to=start_time_to
-    )
+@app.get("/videos", response_model=List[VideoRead])
+async def list_videos_endpoint(
+    db: AsyncSession = Depends(get_db),
+):
+    return await crud.list_videos(db)
 
-@app.get("/videos")
-async def get_videos(params: VideoGet = Depends(get_pagination_video)):
-    # Логика выборки по params
-    return {"filtered_videos": []}
+@app.get("/videos/{video_id}", response_model=VideoRead)
+async def get_video_endpoint(
+    video_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    video = await crud.get_video(db, video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+    return video
+
+@app.delete("/videos/{video_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_video_endpoint(
+    video_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    ok = await crud.delete_video(db, video_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Video not found")
